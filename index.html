@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Travel</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<meta name="robots" content="noindex,nofollow">
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; font: 16px system-ui, sans-serif; background: #f5f5f3; color: #1c1c1c; }
+  form { width: min(320px, 90vw); display: flex; flex-direction: column; gap: 12px; }
+  input[type=password], button { font: inherit; padding: 12px; border-radius: 8px; border: 1px solid #bdb7a9; }
+  button { background: #0b5cad; color: #fff; border: none; }
+</style>
+</head>
+<body>
+<form id="f" hidden>
+  <input type="password" id="pw" placeholder="Contraseña" autocomplete="current-password" required>
+  <label><input type="checkbox" id="keep" checked> Recordar en este móvil</label>
+  <button id="go">Abrir</button>
+</form>
+<p id="msg">Cargando…</p>
+<script>
+(function () {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+  var form = document.getElementById('f'), msg = document.getElementById('msg');
+
+  function store(mode, fn) {
+    return new Promise(function (ok, no) {
+      var open = indexedDB.open('travel-app', 1);
+      open.onupgradeneeded = function () { open.result.createObjectStore('keys'); };
+      open.onerror = function () { no(open.error); };
+      open.onsuccess = function () {
+        var tx = open.result.transaction('keys', mode), req = fn(tx.objectStore('keys'));
+        tx.oncomplete = function () { open.result.close(); ok(req.result); };
+        tx.onerror = function () { no(tx.error); };
+      };
+    });
+  }
+
+  async function unpack(bytes, key) {
+    var plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(16, 28) }, key, bytes.slice(28));
+    return new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+  }
+
+  function show(html) { document.open(); document.write(html); document.close(); }
+
+  (async function () {
+    var res = await fetch('data.bin');
+    if (!res.ok) throw new Error('data.bin ' + res.status);
+    var bytes = new Uint8Array(await res.arrayBuffer());
+    var salt = bytes.slice(0, 16), saltId = Array.from(salt).join('.');
+
+    var saved = await store('readonly', function (s) { return s.get(saltId); }).catch(function () { return null; });
+    if (saved) {
+      try { show(await unpack(bytes, saved)); return; } catch (e) { /* clave antigua: pedir de nuevo */ }
+    }
+    form.hidden = false;
+    msg.textContent = '';
+    form.onsubmit = async function (ev) {
+      ev.preventDefault();
+      msg.textContent = 'Abriendo…';
+      try {
+        var raw = await crypto.subtle.importKey('raw', new TextEncoder().encode(document.getElementById('pw').value), 'PBKDF2', false, ['deriveKey']);
+        var key = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: salt, iterations: 600000 },
+          raw, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+        var html = await unpack(bytes, key);
+        if (document.getElementById('keep').checked) {
+          await store('readwrite', function (s) { s.clear(); return s.put(key, saltId); }).catch(function () {});
+        }
+        show(html);
+      } catch (e) {
+        msg.textContent = e.name === 'OperationError' ? 'Contraseña incorrecta.' : 'Error: ' + e.message;
+      }
+    };
+  })().catch(function (e) { msg.textContent = 'No se pudo cargar: ' + e.message; });
+})();
+</script>
+</body>
+</html>
